@@ -81,7 +81,7 @@ class WhatsAppReplyService : NotificationListenerService() {
         incomingText: String,
         replyAction: Notification.Action
     ) {
-        val apiKey = prefs.getString("api_key", "") ?: ""
+        val apiKey = prefs.getString("api_key", "")?.trim() ?: ""
         if (apiKey.isEmpty()) {
             writeLog(prefs, "Ошибка: не указан API Key.")
             return
@@ -94,13 +94,13 @@ class WhatsAppReplyService : NotificationListenerService() {
             chatHistory.removeAt(0)
         }
 
-        val reply = callGeminiApi(apiKey, systemPrompt, chatHistory)
+        val (reply, errorDetail) = callGeminiApi(apiKey, systemPrompt, chatHistory)
         if (!reply.isNullOrBlank()) {
             chatHistory.add("model" to reply)
             sendReplyViaNotification(replyAction, reply)
-            writeLog(prefs, "Она: $incomingText\nБот: $reply")
+            writeLog(prefs, "Входящее: $incomingText\nБот: $reply")
         } else {
-            writeLog(prefs, "Ошибка запроса к Gemini API (проверьте VPN и ключ).")
+            writeLog(prefs, "Ошибка API: $errorDetail")
         }
     }
 
@@ -108,12 +108,13 @@ class WhatsAppReplyService : NotificationListenerService() {
         apiKey: String,
         systemPrompt: String,
         history: List<Pair<String, String>>
-    ): String? {
+    ): Pair<String?, String> {
         return try {
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("x-goog-api-key", apiKey)
                 connectTimeout = 15000
                 readTimeout = 15000
                 doOutput = true
@@ -138,22 +139,27 @@ class WhatsAppReplyService : NotificationListenerService() {
                 writer.write(rootJson.toString())
             }
 
-            if (conn.responseCode in 200..299) {
+            val code = conn.responseCode
+            if (code in 200..299) {
                 val responseStr = conn.inputStream.bufferedReader().use { it.readText() }
                 val jsonResponse = JSONObject(responseStr)
-                jsonResponse.getJSONArray("candidates")
-                    .getJSONObject(0)
-                    .getJSONObject("content")
-                    .getJSONArray("parts")
-                    .getJSONObject(0)
-                    .getString("text")
-                    .trim()
+                val candidates = jsonResponse.optJSONArray("candidates")
+                if (candidates == null || candidates.length() == 0) {
+                    return null to "Ответ заблокирован фильтром безопасности."
+                }
+                val content = candidates.getJSONObject(0).optJSONObject("content")
+                val parts = content?.optJSONArray("parts")
+                if (parts == null || parts.length() == 0) {
+                    return null to "Пустой ответ (сработал фильтр безопасности)."
+                }
+                val text = parts.getJSONObject(0).getString("text").trim()
+                text to ""
             } else {
-                null
+                val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "Нет описания"
+                null to "HTTP $code: $errBody"
             }
         } catch (e: Exception) {
-            e.printStackTrace()
-            null
+            null to "Сеть/VPN: ${e.message}"
         }
     }
 

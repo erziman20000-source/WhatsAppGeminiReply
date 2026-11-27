@@ -22,15 +22,22 @@ class WhatsAppReplyService : NotificationListenerService() {
     private var lastHandledKey: String = ""
 
     companion object {
-        private val chatHistory = mutableListOf<Pair<String, String>>()
+        private val allowedPackages = setOf(
+            "com.whatsapp",
+            "org.telegram.messenger",
+            "org.telegram.messenger.web"
+        )
+
+        private val chatHistories = mutableMapOf<String, MutableList<Pair<String, String>>>()
 
         fun clearHistory() {
-            chatHistory.clear()
+            chatHistories.clear()
         }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn == null || sbn.packageName != "com.whatsapp") return
+        val pkg = sbn?.packageName ?: return
+        if (pkg !in allowedPackages) return
 
         val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
         if (!prefs.getBoolean("is_enabled", false)) return
@@ -48,15 +55,19 @@ class WhatsAppReplyService : NotificationListenerService() {
         val isGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
 
         if (isGroup) return
+        // В Telegram групповые чаты и каналы часто имеют заголовок формата "Группа: Автор"
+        if (pkg.startsWith("org.telegram") && title.contains(":")) return
 
         val targetContact = prefs.getString("target_contact", "")?.trim() ?: ""
         if (targetContact.isEmpty() || !title.equals(targetContact, ignoreCase = true)) return
 
-        val msgSignature = "${sbn.postTime}_$text"
+        val msgSignature = "${pkg}_${sbn.postTime}_$text"
         if (msgSignature == lastHandledKey) return
         lastHandledKey = msgSignature
 
         val replyAction = findReplyAction(sbn.notification) ?: return
+        val sourceLabel = if (pkg == "com.whatsapp") "WhatsApp" else "Telegram"
+        val historyKey = "${sourceLabel}_${targetContact.lowercase()}"
 
         synchronized(messageBuffer) {
             messageBuffer.add(text)
@@ -71,13 +82,15 @@ class WhatsAppReplyService : NotificationListenerService() {
                 res
             }
             if (combinedText.isNotEmpty()) {
-                processAndReply(prefs, combinedText, replyAction)
+                processAndReply(prefs, sourceLabel, historyKey, combinedText, replyAction)
             }
         }
     }
 
     private fun processAndReply(
         prefs: android.content.SharedPreferences,
+        sourceLabel: String,
+        historyKey: String,
         incomingText: String,
         replyAction: Notification.Action
     ) {
@@ -88,19 +101,20 @@ class WhatsAppReplyService : NotificationListenerService() {
         }
 
         val systemPrompt = prefs.getString("system_prompt", "") ?: ""
+        val history = chatHistories.getOrPut(historyKey) { mutableListOf() }
 
-        chatHistory.add("user" to incomingText)
-        while (chatHistory.size > 10) {
-            chatHistory.removeAt(0)
+        history.add("user" to incomingText)
+        while (history.size > 10) {
+            history.removeAt(0)
         }
 
-        val (reply, errorDetail) = callGeminiApi(apiKey, systemPrompt, chatHistory)
+        val (reply, errorDetail) = callGeminiApi(apiKey, systemPrompt, history)
         if (!reply.isNullOrBlank()) {
-            chatHistory.add("model" to reply)
+            history.add("model" to reply)
             sendReplyViaNotification(replyAction, reply)
-            writeLog(prefs, "Входящее: $incomingText\nБот: $reply")
+            writeLog(prefs, "[$sourceLabel] Входящее: $incomingText\nБот: $reply")
         } else {
-            writeLog(prefs, "Ошибка API: $errorDetail")
+            writeLog(prefs, "[$sourceLabel] Ошибка API: $errorDetail")
         }
     }
 

@@ -108,9 +108,9 @@ class WhatsAppReplyService : NotificationListenerService() {
         }
 
         val modelsToTry = listOf(
-            "gemini-3.8-flash-lite",
             "gemini-3.8-flash",
-            "gemini-3.8-flash-lite"
+            "gemini-3.8-flash",
+            "gemini-3.8-flash"
         )
 
         var finalReply: String? = null
@@ -124,7 +124,7 @@ class WhatsAppReplyService : NotificationListenerService() {
             }
             lastError = errorDetail
             if (code == 503 || code == 429 || code == -1) {
-                if (index < modelsToTry.lastIndex) delay(1500)
+                if (index < modelsToTry.lastIndex) delay(2500)
             } else {
                 break
             }

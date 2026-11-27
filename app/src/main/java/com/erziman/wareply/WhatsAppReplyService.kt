@@ -107,16 +107,23 @@ class WhatsAppReplyService : NotificationListenerService() {
             history.removeAt(0)
         }
 
-        val modelsQueue = mutableListOf("gemini-3.8-flash", "gemini-3.8-flash")
-        var discoveredFallbacks = false
+        val modelsQueue = listOf(
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-3.7-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-4-argon",
+            "gemini-4-carbon"
+        )
 
         var finalReply: String? = null
-        var usedModel = "gemini-3.8-flash"
+        var usedModel = ""
         var lastError = ""
 
-        var index = 0
-        while (index < modelsQueue.size) {
-            val modelName = modelsQueue[index]
+        for ((index, modelName) in modelsQueue.withIndex()) {
             val (reply, errorDetail, code) = callGeminiApi(apiKey, modelName, systemPrompt, history)
             if (!reply.isNullOrBlank()) {
                 finalReply = reply
@@ -125,18 +132,9 @@ class WhatsAppReplyService : NotificationListenerService() {
             }
             lastError = errorDetail
 
-            if (code == 503 || code == 429 || code == -1) {
-                if (!discoveredFallbacks && index >= 1) {
-                    discoveredFallbacks = true
-                    val dynamicModels = discoverFallbackModels(apiKey)
-                    for (m in dynamicModels) {
-                        if (m != "gemini-3.8-flash" && m !in modelsQueue) {
-                            modelsQueue.add(m)
-                        }
-                    }
-                }
-                index++
-                if (index < modelsQueue.size) delay(2500)
+            // При 429 (лимит), 503 (перегрузка), 404 (закрытая модель) или сетевом сбое (-1) идём к следующей модели
+            if (code == 429 || code == 503 || code == 404 || code == -1) {
+                if (index < modelsQueue.lastIndex) delay(1200)
             } else {
                 break
             }
@@ -148,39 +146,6 @@ class WhatsAppReplyService : NotificationListenerService() {
             writeLog(prefs, "[$sourceLabel | $usedModel]\nВходящее: $incomingText\nБот: $finalReply")
         } else {
             writeLog(prefs, "[$sourceLabel] Ошибка API: $lastError")
-        }
-    }
-
-    private fun discoverFallbackModels(apiKey: String): List<String> {
-        return try {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                setRequestProperty("x-goog-api-key", apiKey)
-                setRequestProperty("Connection", "close")
-                connectTimeout = 20000
-                readTimeout = 20000
-            }
-            if (conn.responseCode in 200..299) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val models = JSONObject(body).optJSONArray("models") ?: return emptyList()
-                val candidates = mutableListOf<String>()
-                for (i in 0 until models.length()) {
-                    val m = models.getJSONObject(i)
-                    val methods = m.optJSONArray("supportedGenerationMethods")?.toString() ?: ""
-                    if (methods.contains("generateContent")) {
-                        val name = m.getString("name").removePrefix("models/")
-                        if (name.contains("gemini") && !name.contains("embedding") && !name.contains("image") && !name.contains("tts")) {
-                            candidates.add(name)
-                        }
-                    }
-                }
-                candidates.take(4)
-            } else {
-                emptyList()
-            }
-        } catch (_: Exception) {
-            emptyList()
         }
     }
 

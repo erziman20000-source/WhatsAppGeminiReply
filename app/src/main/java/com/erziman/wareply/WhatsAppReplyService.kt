@@ -108,7 +108,7 @@ class WhatsAppReplyService : NotificationListenerService() {
         }
 
         val modelsToTry = listOf(
-            "gemini-3.8-flash",
+            "gemini-3.8-flash-lite",
             "gemini-3.8-flash",
             "gemini-3.8-flash-lite"
         )
@@ -123,9 +123,8 @@ class WhatsAppReplyService : NotificationListenerService() {
                 break
             }
             lastError = errorDetail
-            // Повторяем только при временной перегрузке сервера (503 / 429)
-            if (code == 503 || code == 429) {
-                if (index < modelsToTry.lastIndex) delay(2000)
+            if (code == 503 || code == 429 || code == -1) {
+                if (index < modelsToTry.lastIndex) delay(1500)
             } else {
                 break
             }
@@ -152,8 +151,8 @@ class WhatsAppReplyService : NotificationListenerService() {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("x-goog-api-key", apiKey)
-                connectTimeout = 15000
-                readTimeout = 15000
+                connectTimeout = 45000
+                readTimeout = 45000
                 doOutput = true
             }
 
@@ -196,7 +195,7 @@ class WhatsAppReplyService : NotificationListenerService() {
                 Triple(null, "HTTP $code: $errBody", code)
             }
         } catch (e: Exception) {
-            Triple(null, "Сеть/VPN: ${e.message}", -1)
+            Triple(null, "Сеть/VPN (${e.javaClass.simpleName}): ${e.message}", -1)
         }
     }
 

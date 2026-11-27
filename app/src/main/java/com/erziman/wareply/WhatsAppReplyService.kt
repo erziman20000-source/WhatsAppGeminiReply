@@ -55,7 +55,6 @@ class WhatsAppReplyService : NotificationListenerService() {
         val isGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
 
         if (isGroup) return
-        // В Telegram групповые чаты и каналы часто имеют заголовок формата "Группа: Автор"
         if (pkg.startsWith("org.telegram") && title.contains(":")) return
 
         val targetContact = prefs.getString("target_contact", "")?.trim() ?: ""
@@ -124,7 +123,7 @@ class WhatsAppReplyService : NotificationListenerService() {
         history: List<Pair<String, String>>
     ): Pair<String?, String> {
         return try {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=$apiKey")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")

@@ -86,7 +86,7 @@ class WhatsAppReplyService : NotificationListenerService() {
         }
     }
 
-    private fun processAndReply(
+    private suspend fun processAndReply(
         prefs: android.content.SharedPreferences,
         sourceLabel: String,
         historyKey: String,
@@ -107,23 +107,47 @@ class WhatsAppReplyService : NotificationListenerService() {
             history.removeAt(0)
         }
 
-        val (reply, errorDetail) = callGeminiApi(apiKey, systemPrompt, history)
-        if (!reply.isNullOrBlank()) {
-            history.add("model" to reply)
-            sendReplyViaNotification(replyAction, reply)
-            writeLog(prefs, "[$sourceLabel] Входящее: $incomingText\nБот: $reply")
+        val modelsToTry = listOf(
+            "gemini-3.8-flash",
+            "gemini-3.8-flash",
+            "gemini-3.8-flash-lite"
+        )
+
+        var finalReply: String? = null
+        var lastError = ""
+
+        for ((index, modelName) in modelsToTry.withIndex()) {
+            val (reply, errorDetail, code) = callGeminiApi(apiKey, modelName, systemPrompt, history)
+            if (!reply.isNullOrBlank()) {
+                finalReply = reply
+                break
+            }
+            lastError = errorDetail
+            // Повторяем только при временной перегрузке сервера (503 / 429)
+            if (code == 503 || code == 429) {
+                if (index < modelsToTry.lastIndex) delay(2000)
+            } else {
+                break
+            }
+        }
+
+        if (!finalReply.isNullOrBlank()) {
+            history.add("model" to finalReply)
+            sendReplyViaNotification(replyAction, finalReply)
+            writeLog(prefs, "[$sourceLabel] Входящее: $incomingText\nБот: $finalReply")
         } else {
-            writeLog(prefs, "[$sourceLabel] Ошибка API: $errorDetail")
+            writeLog(prefs, "[$sourceLabel] Ошибка API: $lastError")
         }
     }
 
     private fun callGeminiApi(
         apiKey: String,
+        modelName: String,
         systemPrompt: String,
         history: List<Pair<String, String>>
-    ): Pair<String?, String> {
+    ): Triple<String?, String, Int> {
         return try {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=$apiKey")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$apiKey")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -158,21 +182,21 @@ class WhatsAppReplyService : NotificationListenerService() {
                 val jsonResponse = JSONObject(responseStr)
                 val candidates = jsonResponse.optJSONArray("candidates")
                 if (candidates == null || candidates.length() == 0) {
-                    return null to "Ответ заблокирован фильтром безопасности."
+                    return Triple(null, "Ответ заблокирован фильтром безопасности.", code)
                 }
                 val content = candidates.getJSONObject(0).optJSONObject("content")
                 val parts = content?.optJSONArray("parts")
                 if (parts == null || parts.length() == 0) {
-                    return null to "Пустой ответ (сработал фильтр безопасности)."
+                    return Triple(null, "Пустой ответ (сработал фильтр безопасности).", code)
                 }
                 val text = parts.getJSONObject(0).getString("text").trim()
-                text to ""
+                Triple(text, "", code)
             } else {
                 val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "Нет описания"
-                null to "HTTP $code: $errBody"
+                Triple(null, "HTTP $code: $errBody", code)
             }
         } catch (e: Exception) {
-            null to "Сеть/VPN: ${e.message}"
+            Triple(null, "Сеть/VPN: ${e.message}", -1)
         }
     }
 

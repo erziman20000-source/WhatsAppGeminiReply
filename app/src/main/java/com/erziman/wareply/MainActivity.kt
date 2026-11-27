@@ -1,163 +1,270 @@
 package com.erziman.wareply
 
-import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
+import android.view.Gravity
 import android.widget.*
+import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlin.concurrent.thread
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
-    private var statusText: TextView? = null
-    private var logView: TextView? = null
+    private lateinit var tvStatus: TextView
+    private lateinit var etApiKey: EditText
+    private lateinit var etContact: EditText
+    private lateinit var etPrompt: EditText
+    private lateinit var rgDuration: RadioGroup
+    private lateinit var rb5Min: RadioButton
+    private lateinit var rb30Min: RadioButton
+    private lateinit var rbUnlimited: RadioButton
+    private lateinit var swEnabled: Switch
+    private lateinit var tvLog: TextView
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val logUpdater = object : Runnable {
+        override fun run() {
+            val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
+            tvLog.text = prefs.getString("last_log", "Ожидание сообщений...")
+            updateStatusText()
+            handler.postDelayed(this, 2000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        try {
-            val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#121212"))
+            setPadding(40, 40, 40, 40)
+        }
 
-            val scrollView = ScrollView(this)
-            val layout = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(45, 50, 45, 50)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        tvStatus = TextView(this).apply {
+            text = "Статус: Проверка..."
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            setPadding(0, 0, 0, 20)
+        }
+        root.addView(tvStatus)
+
+        val btnPermission = Button(this).apply {
+            text = "1. ВЫДАТЬ ДОСТУП К УВЕДОМЛЕНИЯМ"
+        }
+        root.addView(btnPermission)
+
+        root.addView(makeLabel("Gemini API Key:"))
+        etApiKey = EditText(this).apply {
+            hint = "Вставьте ключ AQ..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+        }
+        root.addView(etApiKey)
+
+        root.addView(makeLabel("Кому отвечать (точное имя в WhatsApp/Telegram):"))
+        etContact = EditText(this).apply {
+            hint = "Например: Котик❤️"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+        }
+        root.addView(etContact)
+
+        root.addView(makeLabel("Инструкция для Gemini:"))
+        etPrompt = EditText(this).apply {
+            hint = "Стиль общения..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+        }
+        root.addView(etPrompt)
+
+        root.addView(makeLabel("Время работы автоответчика:"))
+        rgDuration = RadioGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 8, 0, 20)
+        }
+        rb5Min = RadioButton(this).apply { text = "5 мин"; setTextColor(Color.WHITE) }
+        rb30Min = RadioButton(this).apply { text = "30 мин"; setTextColor(Color.WHITE) }
+        rbUnlimited = RadioButton(this).apply { text = "Безлимит"; setTextColor(Color.WHITE) }
+        rgDuration.addView(rb5Min)
+        rgDuration.addView(rb30Min)
+        rgDuration.addView(rbUnlimited)
+        root.addView(rgDuration)
+
+        swEnabled = Switch(this).apply {
+            text = "Автоответчик включён"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            setPadding(0, 12, 0, 24)
+        }
+        root.addView(swEnabled)
+
+        val btnSave = Button(this).apply {
+            text = "СОХРАНИТЬ И ПРИМЕНИТЬ"
+        }
+        root.addView(btnSave)
+
+        val btnCheckModels = Button(this).apply {
+            text = "ПРОВЕРИТЬ ДОСТУПНЫЕ МОДЕЛИ"
+        }
+        root.addView(btnCheckModels)
+
+        root.addView(makeLabel("Журнал последних ответов:"))
+        tvLog = TextView(this).apply {
+            text = "Ожидание сообщений..."
+            setTextColor(Color.LTGRAY)
+            textSize = 13f
+            setPadding(0, 8, 0, 40)
+        }
+        root.addView(tvLog)
+
+        scroll.addView(root)
+        setContentView(scroll)
+
+        val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
+        etApiKey.setText(prefs.getString("api_key", ""))
+        etContact.setText(prefs.getString("target_contact", ""))
+        etPrompt.setText(prefs.getString("system_prompt", ""))
+        swEnabled.isChecked = prefs.getBoolean("is_enabled", false)
+
+        when (prefs.getInt("duration_mode", 0)) {
+            5 -> rb5Min.isChecked = true
+            30 -> rb30Min.isChecked = true
+            else -> rbUnlimited.isChecked = true
+        }
+
+        btnPermission.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+
+        btnSave.setOnClickListener {
+            val apiKey = etApiKey.text.toString().trim()
+            val contact = etContact.text.toString().trim()
+            val prompt = etPrompt.text.toString().trim()
+            val enabled = swEnabled.isChecked
+
+            val durationMode = when {
+                rb5Min.isChecked -> 5
+                rb30Min.isChecked -> 30
+                else -> 0
             }
 
-            statusText = TextView(this).apply {
-                textSize = 16f
-                setPadding(0, 0, 0, 24)
+            val endTime = if (enabled && durationMode > 0) {
+                System.currentTimeMillis() + durationMode * 60_000L
+            } else {
+                0L
             }
 
-            val permBtn = Button(this).apply {
-                text = "1. Выдать доступ к уведомлениям"
-                setOnClickListener {
-                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                }
-            }
-
-            val apiKeyInput = EditText(this).apply {
-                hint = "Вставьте новый Gemini API Key"
-                setText(prefs.getString("api_key", ""))
-            }
-
-            val contactInput = EditText(this).apply {
-                hint = "Имя контакта в WhatsApp (напр. Эльнашка)"
-                setText(prefs.getString("target_contact", "Эльнашка"))
-            }
-
-            val promptInput = EditText(this).apply {
-                hint = "Стиль ответа (системный промт)"
-                minLines = 3
-                setText(
-                    prefs.getString(
-                        "system_prompt",
-                        "Ты отвечаешь в личной переписке WhatsApp от лица парня. Отвечай коротко, естественно, дружелюбно и с лёгким юмором, как живой человек. Не используй канцелярит и не признавайся, что ты ИИ."
-                    )
+            prefs.edit()
+                .putString("api_key", apiKey)
+                .putString("target_contact", contact)
+                .putString("system_prompt", prompt)
+                .putBoolean("is_enabled", enabled)
+                .putInt("duration_mode", durationMode)
+                .putLong("end_time", endTime)
+                .putString(
+                    "last_log",
+                    if (enabled) "Настройки сохранены. Ожидание сообщений для: $contact" else "Автоответчик выключен."
                 )
-            }
+                .apply()
 
-            val durationLabel = TextView(this).apply {
-                text = "\nВремя работы автоответчика:"
-                textSize = 15f
-            }
+            WhatsAppReplyService.clearHistory()
+            tvLog.text = prefs.getString("last_log", "")
+            Toast.makeText(this, "Сохранено!", Toast.LENGTH_SHORT).show()
+        }
 
-            val radioGroup = RadioGroup(this).apply {
-                orientation = RadioGroup.HORIZONTAL
+        btnCheckModels.setOnClickListener {
+            val apiKey = etApiKey.text.toString().trim()
+            if (apiKey.isEmpty()) {
+                Toast.makeText(this, "Сначала вставьте API Key", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
             }
-            val rb5 = RadioButton(this).apply { text = "5 мин"; id = 5 }
-            val rb30 = RadioButton(this).apply { text = "30 мин"; id = 30 }
-            val rbInf = RadioButton(this).apply { text = "Безлимит"; id = 0 }
-            radioGroup.addView(rb5)
-            radioGroup.addView(rb30)
-            radioGroup.addView(rbInf)
-            radioGroup.check(5)
+            prefs.edit().putString("last_log", "Запрашиваю список доступных моделей у Google...").apply()
+            tvLog.text = "Запрашиваю список доступных моделей у Google..."
 
-            val activeSwitch = Switch(this).apply {
-                text = "Автоответчик включён"
-                textSize = 17f
-                setPadding(0, 30, 0, 30)
-                isChecked = prefs.getBoolean("is_enabled", false)
+            thread {
+                val result = fetchAvailableModels(apiKey)
+                prefs.edit().putString("last_log", result).apply()
             }
+        }
+    }
 
-            val saveBtn = Button(this).apply {
-                text = "Сохранить и применить"
-                setOnClickListener {
-                    val minutes = radioGroup.checkedRadioButtonId
-                    val endTime = if (minutes > 0 && activeSwitch.isChecked) {
-                        System.currentTimeMillis() + minutes * 60_000L
-                    } else {
-                        0L
+    private fun makeLabel(title: String): TextView {
+        return TextView(this).apply {
+            text = title
+            setTextColor(Color.parseColor("#AAAAAA"))
+            setPadding(0, 24, 0, 6)
+        }
+    }
+
+    private fun fetchAvailableModels(apiKey: String): String {
+        return try {
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("x-goog-api-key", apiKey)
+                setRequestProperty("Connection", "close")
+                connectTimeout = 30000
+                readTimeout = 30000
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val json = JSONObject(body)
+                val models = json.optJSONArray("models") ?: return "Список моделей пуст."
+                val validNames = mutableListOf<String>()
+                for (i in 0 until models.length()) {
+                    val m = models.getJSONObject(i)
+                    val methods = m.optJSONArray("supportedGenerationMethods")?.toString() ?: ""
+                    if (methods.contains("generateContent")) {
+                        val rawName = m.getString("name").removePrefix("models/")
+                        validNames.add(rawName)
                     }
-
-                    prefs.edit()
-                        .putString("api_key", apiKeyInput.text.toString().trim())
-                        .putString("target_contact", contactInput.text.toString().trim())
-                        .putString("system_prompt", promptInput.text.toString().trim())
-                        .putBoolean("is_enabled", activeSwitch.isChecked)
-                        .putLong("end_time", endTime)
-                        .apply()
-
-                    WhatsAppReplyService.clearHistory()
-                    Toast.makeText(this@MainActivity, "Настройки сохранены!", Toast.LENGTH_SHORT).show()
                 }
+                if (validNames.isEmpty()) {
+                    "Нет моделей с поддержкой generateContent."
+                } else {
+                    "Доступные модели (${validNames.size}):\n" + validNames.joinToString("\n• ", prefix = "• ")
+                }
+            } else {
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "Нет описания"
+                "Ошибка проверки моделей HTTP $code:\n$err"
             }
-
-            val logTitle = TextView(this).apply {
-                text = "\nЖурнал последних ответов:"
-                textSize = 15f
-            }
-
-            logView = TextView(this).apply {
-                textSize = 13f
-                setPadding(0, 12, 0, 0)
-                text = prefs.getString("last_log", "Пока сообщений не было.")
-            }
-
-            layout.addView(statusText)
-            layout.addView(permBtn)
-            layout.addView(TextView(this).apply { text = "\nGemini API Key:" })
-            layout.addView(apiKeyInput)
-            layout.addView(TextView(this).apply { text = "\nКому отвечать (точное имя в WhatsApp):" })
-            layout.addView(contactInput)
-            layout.addView(TextView(this).apply { text = "\nИнструкция для Gemini:" })
-            layout.addView(promptInput)
-            layout.addView(durationLabel)
-            layout.addView(radioGroup)
-            layout.addView(activeSwitch)
-            layout.addView(saveBtn)
-            layout.addView(logTitle)
-            layout.addView(logView)
-
-            scrollView.addView(layout)
-            setContentView(scrollView)
-
-            updateStatus()
         } catch (e: Exception) {
-            val errorText = TextView(this).apply {
-                text = "Ошибка запуска:\n${e.stackTraceToString()}"
-                setPadding(30, 30, 30, 30)
-            }
-            setContentView(ScrollView(this).apply { addView(errorText) })
+            "Ошибка сети/VPN при проверке моделей: ${e.message}"
         }
     }
 
     override fun onResume() {
         super.onResume()
-        updateStatus()
+        handler.post(logUpdater)
     }
 
-    private fun updateStatus() {
-        val enabled = isNotificationServiceEnabled()
-        statusText?.text = if (enabled) {
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(logUpdater)
+    }
+
+    private fun updateStatusText() {
+        val active = isNotificationServiceEnabled()
+        tvStatus.text = if (active) {
             "Статус: Доступ к уведомлениям АКТИВЕН ✅"
         } else {
-            "Статус: Доступ к уведомлениям НЕ ВЫДАН ❌"
+            "Статус: Доступ к уведомлениям ОТКЛЮЧЁН ❌"
         }
-        val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
-        logView?.text = prefs.getString("last_log", "Пока сообщений не было.")
     }
 
     private fun isNotificationServiceEnabled(): Boolean {

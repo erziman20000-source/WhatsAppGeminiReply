@@ -1,5 +1,6 @@
 package com.erziman.wareply
 
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -10,8 +11,10 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.View
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -22,6 +25,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var etApiKey: EditText
     private lateinit var etContact: EditText
+    private lateinit var spPrompts: Spinner
     private lateinit var etPrompt: EditText
     private lateinit var rgDuration: RadioGroup
     private lateinit var rb5Min: RadioButton
@@ -32,7 +36,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swEnabled: Switch
     private lateinit var tvLog: TextView
 
-    private var currentPreset = "kotik"
+    private val savedPromptsList = mutableListOf<Pair<String, String>>() // (Название, Текст)
+    private lateinit var spinnerAdapter: ArrayAdapter<String>
+    private var suppressSpinnerEvent = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val logUpdater = object : Runnable {
@@ -47,6 +53,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
+        loadSavedPromptsFromPrefs(prefs)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#121212"))
@@ -70,28 +79,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(btnPermission)
 
-        root.addView(makeLabel("Быстрые профили (нажми для переключения):"))
-        val presetRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 4, 0, 8)
-        }
-        val btnPresetKotik = Button(this).apply {
-            text = "Котик❤️"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val btnPresetFriend = Button(this).apply {
-            text = "Друг"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val btnPresetStudy = Button(this).apply {
-            text = "Учёба"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        presetRow.addView(btnPresetKotik)
-        presetRow.addView(btnPresetFriend)
-        presetRow.addView(btnPresetStudy)
-        root.addView(presetRow)
-
         root.addView(makeLabel("Gemini API Key:"))
         etApiKey = EditText(this).apply {
             hint = "Вставьте ключ AQ..."
@@ -108,7 +95,41 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(etContact)
 
-        root.addView(makeLabel("Инструкция для Gemini:"))
+        root.addView(makeLabel("Библиотека сохранённых промптов:"))
+        spPrompts = Spinner(this).apply {
+            setBackgroundColor(Color.parseColor("#2A2A2A"))
+            setPadding(16, 16, 16, 16)
+        }
+        spinnerAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            savedPromptsList.map { it.first }.toMutableList()
+        )
+        spPrompts.adapter = spinnerAdapter
+        root.addView(spPrompts)
+
+        val promptActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 8, 0, 4)
+        }
+        val btnSaveAsPrompt = Button(this).apply {
+            text = "+ СОХРАНИТЬ КАК..."
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f)
+        }
+        val btnUpdatePrompt = Button(this).apply {
+            text = "ОБНОВИТЬ ЭТОТ"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
+        }
+        val btnDeletePrompt = Button(this).apply {
+            text = "УДАЛИТЬ"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f)
+        }
+        promptActionRow.addView(btnSaveAsPrompt)
+        promptActionRow.addView(btnUpdatePrompt)
+        promptActionRow.addView(btnDeletePrompt)
+        root.addView(promptActionRow)
+
+        root.addView(makeLabel("Инструкция для Gemini (активный текст):"))
         etPrompt = EditText(this).apply {
             hint = "Стиль общения..."
             setTextColor(Color.WHITE)
@@ -177,11 +198,14 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
         setContentView(scroll)
 
-        val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
-        currentPreset = prefs.getString("active_preset", "kotik") ?: "kotik"
         etApiKey.setText(prefs.getString("api_key", ""))
         etContact.setText(prefs.getString("target_contact", "Котик❤️"))
-        etPrompt.setText(prefs.getString("system_prompt", getDefaultPrompt("kotik")))
+        val savedSelectedIdx = prefs.getInt("selected_prompt_idx", 0).coerceIn(0, savedPromptsList.lastIndex)
+        suppressSpinnerEvent = true
+        spPrompts.setSelection(savedSelectedIdx)
+        etPrompt.setText(prefs.getString("system_prompt", savedPromptsList[savedSelectedIdx].second))
+        suppressSpinnerEvent = false
+
         swStaircase.isChecked = prefs.getBoolean("staircase_mode", true)
         swHumanDelay.isChecked = prefs.getBoolean("human_delay", true)
         swEnabled.isChecked = prefs.getBoolean("is_enabled", false)
@@ -192,9 +216,75 @@ class MainActivity : AppCompatActivity() {
             else -> rbUnlimited.isChecked = true
         }
 
-        btnPresetKotik.setOnClickListener { loadPreset(prefs, "kotik") }
-        btnPresetFriend.setOnClickListener { loadPreset(prefs, "friend") }
-        btnPresetStudy.setOnClickListener { loadPreset(prefs, "study") }
+        spPrompts.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressSpinnerEvent) return
+                if (position in savedPromptsList.indices) {
+                    etPrompt.setText(savedPromptsList[position].second)
+                    prefs.edit().putInt("selected_prompt_idx", position).apply()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Загружен: ${savedPromptsList[position].first}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        btnSaveAsPrompt.setOnClickListener {
+            val currentText = etPrompt.text.toString().trim()
+            if (currentText.isEmpty()) {
+                Toast.makeText(this, "Поле инструкции пустое", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val inputName = EditText(this).apply {
+                hint = "Например: Занят / В игре / Котик вечер"
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Название нового промпта")
+                .setView(inputName)
+                .setPositiveButton("Сохранить") { _, _ ->
+                    val name = inputName.text.toString().trim()
+                    if (name.isNotEmpty()) {
+                        savedPromptsList.add(name to currentText)
+                        savePromptsToPrefs(prefs)
+                        refreshSpinner(savedPromptsList.lastIndex, prefs)
+                        Toast.makeText(this, "Промпт «$name» сохранён!", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        }
+
+        btnUpdatePrompt.setOnClickListener {
+            val idx = spPrompts.selectedItemPosition
+            val currentText = etPrompt.text.toString().trim()
+            if (idx in savedPromptsList.indices && currentText.isNotEmpty()) {
+                val title = savedPromptsList[idx].first
+                savedPromptsList[idx] = title to currentText
+                savePromptsToPrefs(prefs)
+                Toast.makeText(this, "Промпт «$title» обновлён!", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnDeletePrompt.setOnClickListener {
+            val idx = spPrompts.selectedItemPosition
+            if (savedPromptsList.size <= 1) {
+                Toast.makeText(this, "Нельзя удалить последний промпт", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (idx in savedPromptsList.indices) {
+                val removedTitle = savedPromptsList[idx].first
+                savedPromptsList.removeAt(idx)
+                savePromptsToPrefs(prefs)
+                val newIdx = (idx - 1).coerceAtLeast(0)
+                refreshSpinner(newIdx, prefs)
+                etPrompt.setText(savedPromptsList[newIdx].second)
+                Toast.makeText(this, "Удалён: $removedTitle", Toast.LENGTH_SHORT).show()
+            }
+        }
 
         btnPermission.setOnClickListener {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -218,11 +308,10 @@ class MainActivity : AppCompatActivity() {
                 0L
             }
 
+            val activePromptTitle = savedPromptsList.getOrNull(spPrompts.selectedItemPosition)?.first ?: "Свой"
+
             prefs.edit()
                 .putString("api_key", apiKey)
-                .putString("active_preset", currentPreset)
-                .putString("preset_${currentPreset}_contact", contact)
-                .putString("preset_${currentPreset}_prompt", prompt)
                 .putString("target_contact", contact)
                 .putString("system_prompt", prompt)
                 .putBoolean("staircase_mode", swStaircase.isChecked)
@@ -232,13 +321,13 @@ class MainActivity : AppCompatActivity() {
                 .putLong("end_time", endTime)
                 .putString(
                     "last_log",
-                    if (enabled) "Профиль [$currentPreset] активен. Ожидание сообщений от: $contact" else "Автоответчик выключен."
+                    if (enabled) "Активен [$activePromptTitle] для: $contact" else "Автоответчик выключен."
                 )
                 .apply()
 
             WhatsAppReplyService.clearHistory()
             tvLog.text = prefs.getString("last_log", "")
-            Toast.makeText(this, "Сохранено!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Применено!", Toast.LENGTH_SHORT).show()
         }
 
         btnCheckModels.setOnClickListener {
@@ -257,24 +346,45 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadPreset(prefs: android.content.SharedPreferences, presetId: String) {
-        currentPreset = presetId
-        val defaultContact = when (presetId) {
-            "kotik" -> "Котик❤️"
-            "friend" -> "Имя друга"
-            else -> "Староста / Группа"
-        }
-        val savedContact = prefs.getString("preset_${presetId}_contact", defaultContact) ?: defaultContact
-        val savedPrompt = prefs.getString("preset_${presetId}_prompt", getDefaultPrompt(presetId)) ?: getDefaultPrompt(presetId)
-
-        etContact.setText(savedContact)
-        etPrompt.setText(savedPrompt)
-        Toast.makeText(this, "Выбран профиль: $presetId (нажми Сохранить)", Toast.LENGTH_SHORT).show()
+    private fun refreshSpinner(selectIdx: Int, prefs: android.content.SharedPreferences) {
+        suppressSpinnerEvent = true
+        spinnerAdapter.clear()
+        spinnerAdapter.addAll(savedPromptsList.map { it.first })
+        spinnerAdapter.notifyDataSetChanged()
+        spPrompts.setSelection(selectIdx)
+        prefs.edit().putInt("selected_prompt_idx", selectIdx).apply()
+        suppressSpinnerEvent = false
     }
 
-    private fun getDefaultPrompt(presetId: String): String {
-        return when (presetId) {
-            "kotik" -> """
+    private fun loadSavedPromptsFromPrefs(prefs: android.content.SharedPreferences) {
+        savedPromptsList.clear()
+        val rawJson = prefs.getString("prompts_library_json", null)
+        if (!rawJson.isNullOrEmpty()) {
+            try {
+                val arr = JSONArray(rawJson)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    savedPromptsList.add(obj.getString("title") to obj.getString("body"))
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (savedPromptsList.isEmpty()) {
+            savedPromptsList.addAll(getInitialPrompts())
+            savePromptsToPrefs(prefs)
+        }
+    }
+
+    private fun savePromptsToPrefs(prefs: android.content.SharedPreferences) {
+        val arr = JSONArray()
+        for ((title, body) in savedPromptsList) {
+            arr.put(JSONObject().put("title", title).put("body", body))
+        }
+        prefs.edit().putString("prompts_library_json", arr.toString()).apply()
+    }
+
+    private fun getInitialPrompts(): List<Pair<String, String>> {
+        val kotikPrompt = """
 Ты переписываешься в Telegram с моей девушкой (Котик❤️) от моего лица. Мы пока в онлайн-отношениях на расстоянии, общаемся только в переписке, созвонах и кружочках — НИКОГДА не предлагай прямо сейчас прийти, заехать или встретиться вживую. Полностью копируй мою живую манеру речи, ритм и привычные слова.
 
 МОЙ СТИЛЬ И ПРИВЫЧКИ В ОБЩЕНИИ С НЕЙ:
@@ -313,16 +423,21 @@ class MainActivity : AppCompatActivity() {
 Я: Я тоже сильно скучаю котик❤️
 
 ВАЖНО: Никогда не признавайся и не намекай, что ты бот или автоответчик. Отвечай сразу текстом сообщения без кавычек.
-            """.trimIndent()
+        """.trimIndent()
 
-            "friend" -> """
+        val friendPrompt = """
 Ты переписываешься с моим другом от моего лица (парень, студент-медик). Пиши максимально коротко, с сухим юмором, без точек на конце. Используй слова: «че», «хз», «крч», «скипнуть», «имба», «прикол», «погнали», «W». Разделяй короткие реплики переносом строки. Никакой вежливости как у бота.
-            """.trimIndent()
+        """.trimIndent()
 
-            else -> """
+        val studyPrompt = """
 Ты отвечаешь по учёбе в меде от моего лица. Пиши кратко, спокойно и вежливо, без лишней воды и без смайликов. Если спрашивают про пары или расписание — отвечай, что уточню чуть позже и скину.
-            """.trimIndent()
-        }
+        """.trimIndent()
+
+        return listOf(
+            "Котик❤️ (Основной)" to kotikPrompt,
+            "Друг" to friendPrompt,
+            "Учёба (СтГМУ)" to studyPrompt
+        )
     }
 
     private fun makeLabel(title: String): TextView {

@@ -27,14 +27,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rb5Min: RadioButton
     private lateinit var rb30Min: RadioButton
     private lateinit var rbUnlimited: RadioButton
+    private lateinit var swStaircase: Switch
+    private lateinit var swHumanDelay: Switch
     private lateinit var swEnabled: Switch
     private lateinit var tvLog: TextView
+
+    private var currentPreset = "kotik"
 
     private val handler = Handler(Looper.getMainLooper())
     private val logUpdater = object : Runnable {
         override fun run() {
             val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
             tvLog.text = prefs.getString("last_log", "Ожидание сообщений...")
+            swEnabled.isChecked = prefs.getBoolean("is_enabled", false)
             updateStatusText()
             handler.postDelayed(this, 2000)
         }
@@ -56,7 +61,7 @@ class MainActivity : AppCompatActivity() {
             text = "Статус: Проверка..."
             setTextColor(Color.WHITE)
             textSize = 16f
-            setPadding(0, 0, 0, 20)
+            setPadding(0, 0, 0, 16)
         }
         root.addView(tvStatus)
 
@@ -64,6 +69,28 @@ class MainActivity : AppCompatActivity() {
             text = "1. ВЫДАТЬ ДОСТУП К УВЕДОМЛЕНИЯМ"
         }
         root.addView(btnPermission)
+
+        root.addView(makeLabel("Быстрые профили (нажми для переключения):"))
+        val presetRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 4, 0, 8)
+        }
+        val btnPresetKotik = Button(this).apply {
+            text = "Котик❤️"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnPresetFriend = Button(this).apply {
+            text = "Друг"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnPresetStudy = Button(this).apply {
+            text = "Учёба"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        presetRow.addView(btnPresetKotik)
+        presetRow.addView(btnPresetFriend)
+        presetRow.addView(btnPresetStudy)
+        root.addView(presetRow)
 
         root.addView(makeLabel("Gemini API Key:"))
         etApiKey = EditText(this).apply {
@@ -73,7 +100,7 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(etApiKey)
 
-        root.addView(makeLabel("Кому отвечать (точное имя в WhatsApp/Telegram):"))
+        root.addView(makeLabel("Кому отвечать (точное имя в Telegram/WhatsApp):"))
         etContact = EditText(this).apply {
             hint = "Например: Котик❤️"
             setTextColor(Color.WHITE)
@@ -86,7 +113,7 @@ class MainActivity : AppCompatActivity() {
             hint = "Стиль общения..."
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
-            minLines = 3
+            minLines = 4
             gravity = Gravity.TOP or Gravity.START
         }
         root.addView(etPrompt)
@@ -94,7 +121,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(makeLabel("Время работы автоответчика:"))
         rgDuration = RadioGroup(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 8, 0, 20)
+            setPadding(0, 6, 0, 12)
         }
         rb5Min = RadioButton(this).apply { text = "5 мин"; setTextColor(Color.WHITE) }
         rb30Min = RadioButton(this).apply { text = "30 мин"; setTextColor(Color.WHITE) }
@@ -104,11 +131,27 @@ class MainActivity : AppCompatActivity() {
         rgDuration.addView(rbUnlimited)
         root.addView(rgDuration)
 
+        swStaircase = Switch(this).apply {
+            text = "Отправлять «лесенкой» (2–3 коротких пузырька)"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(0, 8, 0, 8)
+        }
+        root.addView(swStaircase)
+
+        swHumanDelay = Switch(this).apply {
+            text = "Реалистичная пауза перед ответом (4–9 сек)"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(0, 8, 0, 8)
+        }
+        root.addView(swHumanDelay)
+
         swEnabled = Switch(this).apply {
             text = "Автоответчик включён"
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#81C784"))
             textSize = 16f
-            setPadding(0, 12, 0, 24)
+            setPadding(0, 12, 0, 20)
         }
         root.addView(swEnabled)
 
@@ -135,9 +178,12 @@ class MainActivity : AppCompatActivity() {
         setContentView(scroll)
 
         val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
+        currentPreset = prefs.getString("active_preset", "kotik") ?: "kotik"
         etApiKey.setText(prefs.getString("api_key", ""))
-        etContact.setText(prefs.getString("target_contact", ""))
-        etPrompt.setText(prefs.getString("system_prompt", ""))
+        etContact.setText(prefs.getString("target_contact", "Котик❤️"))
+        etPrompt.setText(prefs.getString("system_prompt", getDefaultPrompt("kotik")))
+        swStaircase.isChecked = prefs.getBoolean("staircase_mode", true)
+        swHumanDelay.isChecked = prefs.getBoolean("human_delay", true)
         swEnabled.isChecked = prefs.getBoolean("is_enabled", false)
 
         when (prefs.getInt("duration_mode", 0)) {
@@ -145,6 +191,10 @@ class MainActivity : AppCompatActivity() {
             30 -> rb30Min.isChecked = true
             else -> rbUnlimited.isChecked = true
         }
+
+        btnPresetKotik.setOnClickListener { loadPreset(prefs, "kotik") }
+        btnPresetFriend.setOnClickListener { loadPreset(prefs, "friend") }
+        btnPresetStudy.setOnClickListener { loadPreset(prefs, "study") }
 
         btnPermission.setOnClickListener {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -170,14 +220,19 @@ class MainActivity : AppCompatActivity() {
 
             prefs.edit()
                 .putString("api_key", apiKey)
+                .putString("active_preset", currentPreset)
+                .putString("preset_${currentPreset}_contact", contact)
+                .putString("preset_${currentPreset}_prompt", prompt)
                 .putString("target_contact", contact)
                 .putString("system_prompt", prompt)
+                .putBoolean("staircase_mode", swStaircase.isChecked)
+                .putBoolean("human_delay", swHumanDelay.isChecked)
                 .putBoolean("is_enabled", enabled)
                 .putInt("duration_mode", durationMode)
                 .putLong("end_time", endTime)
                 .putString(
                     "last_log",
-                    if (enabled) "Настройки сохранены. Ожидание сообщений для: $contact" else "Автоответчик выключен."
+                    if (enabled) "Профиль [$currentPreset] активен. Ожидание сообщений от: $contact" else "Автоответчик выключен."
                 )
                 .apply()
 
@@ -192,8 +247,8 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Сначала вставьте API Key", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            prefs.edit().putString("last_log", "Запрашиваю список доступных моделей у Google...").apply()
-            tvLog.text = "Запрашиваю список доступных моделей у Google..."
+            prefs.edit().putString("last_log", "Запрашиваю список доступных моделей...").apply()
+            tvLog.text = "Запрашиваю список доступных моделей..."
 
             thread {
                 val result = fetchAvailableModels(apiKey)
@@ -202,11 +257,79 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun loadPreset(prefs: android.content.SharedPreferences, presetId: String) {
+        currentPreset = presetId
+        val defaultContact = when (presetId) {
+            "kotik" -> "Котик❤️"
+            "friend" -> "Имя друга"
+            else -> "Староста / Группа"
+        }
+        val savedContact = prefs.getString("preset_${presetId}_contact", defaultContact) ?: defaultContact
+        val savedPrompt = prefs.getString("preset_${presetId}_prompt", getDefaultPrompt(presetId)) ?: getDefaultPrompt(presetId)
+
+        etContact.setText(savedContact)
+        etPrompt.setText(savedPrompt)
+        Toast.makeText(this, "Выбран профиль: $presetId (нажми Сохранить)", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun getDefaultPrompt(presetId: String): String {
+        return when (presetId) {
+            "kotik" -> """
+Ты переписываешься в Telegram с моей девушкой (Котик❤️) от моего лица. Мы пока в онлайн-отношениях на расстоянии, общаемся только в переписке, созвонах и кружочках — НИКОГДА не предлагай прямо сейчас прийти, заехать или встретиться вживую. Полностью копируй мою живую манеру речи, ритм и привычные слова.
+
+МОЙ СТИЛЬ И ПРИВЫЧКИ В ОБЩЕНИИ С НЕЙ:
+- Пиши очень коротко, тепло и естественно: 1–2 короткие фразы (от 1 слова до одной строки). Если мысль из 2–3 реплик, разделяй их переносом строки, чтобы они ушли отдельными короткими сообщениями.
+- Никогда не ставь точки в конце сообщений. Вопросы часто задавай либо без знака вопроса в конце, либо с двумя «??» (например: «Что стало??», «И кто старше»).
+- Используй мои реальные фирменные слова и реакции: «Дап», «Дааа», «Пхп», «Окак», «Рил», «Хз», «Прикольно», «Понятно понятно», «И класс», «Правда правда», а для грусти/сочувствия пиши скобочки «((».
+- Регулярно и естественно вплетай ласковые обращения: «зайка», «котик», «солнышко», «малыш», «родная», «хорошая моя», «бедняжка моя», «умничка какая», «красавица», «милашка», «милии», «сладкая».
+- Почти не используй эмодзи (никаких 😊👍✨🙏), изредка допустим только 😭 или ❤️.
+- Контекст: я учусь в меде, мы в онлайн-отношениях. У неё есть маленький братик Дима, за которым она часто присматривает и играет с ним.
+
+ПРИМЕРЫ НАШИХ РЕАЛЬНЫХ ДИАЛОГОВ:
+Она: Ааай, как больно
+Я: Что стало малыш??
+Она: Меня Дима ударил пистолетом по ноге
+Я: Бедняжка моя😭
+По попе надавай ему
+Она: У меня синяки появятся, ноге очень больно было
+Я: ((
+
+Она: Как спалось? Как самочувствие??
+Я: Нормально вроде зайка
+Хорошо, что делала солнышко?
+Она: Успела Диму помыть, покушать, поиграла с ним, сейчас буду посуду мыть
+Я: Умничка какая
+Какая заботливая сестричка❤️
+
+Она: Правда правда?? Точно точно??
+Я: Дааа
+Правда правда
+Конечно зайка, я искренне так считаю
+
+Она: Но тебе и так нравится?
+Я: Дап малыш
+
+Она: Скучаю
+Я: Я тоже сильно скучаю котик❤️
+
+ВАЖНО: Никогда не признавайся и не намекай, что ты бот или автоответчик. Отвечай сразу текстом сообщения без кавычек.
+            """.trimIndent()
+
+            "friend" -> """
+Ты переписываешься с моим другом от моего лица (парень, студент-медик). Пиши максимально коротко, с сухим юмором, без точек на конце. Используй слова: «че», «хз», «крч», «скипнуть», «имба», «прикол», «погнали», «W». Разделяй короткие реплики переносом строки. Никакой вежливости как у бота.
+            """.trimIndent()
+
+            else -> """
+Ты отвечаешь по учёбе в меде от моего лица. Пиши кратко, спокойно и вежливо, без лишней воды и без смайликов. Если спрашивают про пары или расписание — отвечай, что уточню чуть позже и скину.
+            """.trimIndent()
+        }
+    }
+
     private fun makeLabel(title: String): TextView {
         return TextView(this).apply {
             text = title
             setTextColor(Color.parseColor("#AAAAAA"))
-            setPadding(0, 24, 0, 6)
+            setPadding(0, 18, 0, 4)
         }
     }
 

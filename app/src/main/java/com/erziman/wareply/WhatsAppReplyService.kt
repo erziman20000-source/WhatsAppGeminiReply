@@ -4,15 +4,19 @@ import android.app.Notification
 import android.app.RemoteInput
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.random.Random
 
 class WhatsAppReplyService : NotificationListenerService() {
 
@@ -20,6 +24,7 @@ class WhatsAppReplyService : NotificationListenerService() {
     private var pendingJob: Job? = null
     private val messageBuffer = mutableListOf<String>()
     private var lastHandledKey: String = ""
+    private var activeTargetTitle: String = ""
 
     companion object {
         private val allowedPackages = setOf(
@@ -32,6 +37,21 @@ class WhatsAppReplyService : NotificationListenerService() {
 
         fun clearHistory() {
             chatHistories.clear()
+        }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        val pkg = sbn?.packageName ?: return
+        if (pkg !in allowedPackages) return
+        val title = sbn.notification?.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: return
+
+        if (activeTargetTitle.isNotEmpty() && title.equals(activeTargetTitle, ignoreCase = true)) {
+            if (pendingJob?.isActive == true) {
+                pendingJob?.cancel()
+                synchronized(messageBuffer) { messageBuffer.clear() }
+                val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
+                writeLog(prefs, "Пауза: ты открыл чат вручную, автоответ отменён.")
+            }
         }
     }
 
@@ -67,14 +87,18 @@ class WhatsAppReplyService : NotificationListenerService() {
         val replyAction = findReplyAction(sbn.notification) ?: return
         val sourceLabel = if (pkg == "com.whatsapp") "WhatsApp" else "Telegram"
         val historyKey = "${sourceLabel}_${targetContact.lowercase()}"
+        activeTargetTitle = title
 
         synchronized(messageBuffer) {
             messageBuffer.add(text)
         }
 
+        val humanDelayEnabled = prefs.getBoolean("human_delay", true)
+        val waitMs = if (humanDelayEnabled) Random.nextLong(4000L, 9000L) else 2500L
+
         pendingJob?.cancel()
         pendingJob = scope.launch {
-            delay(2500)
+            delay(waitMs)
             val combinedText = synchronized(messageBuffer) {
                 val res = messageBuffer.joinToString("\n")
                 messageBuffer.clear()
@@ -100,10 +124,11 @@ class WhatsAppReplyService : NotificationListenerService() {
         }
 
         val systemPrompt = prefs.getString("system_prompt", "") ?: ""
+        val staircaseMode = prefs.getBoolean("staircase_mode", true)
         val history = chatHistories.getOrPut(historyKey) { mutableListOf() }
 
         history.add("user" to incomingText)
-        while (history.size > 10) {
+        while (history.size > 12) {
             history.removeAt(0)
         }
 
@@ -132,9 +157,8 @@ class WhatsAppReplyService : NotificationListenerService() {
             }
             lastError = errorDetail
 
-            // При 429 (лимит), 503 (перегрузка), 404 (закрытая модель) или сетевом сбое (-1) идём к следующей модели
             if (code == 429 || code == 503 || code == 404 || code == -1) {
-                if (index < modelsQueue.lastIndex) delay(1200)
+                if (index < modelsQueue.lastIndex) delay(800)
             } else {
                 break
             }
@@ -142,11 +166,33 @@ class WhatsAppReplyService : NotificationListenerService() {
 
         if (!finalReply.isNullOrBlank()) {
             history.add("model" to finalReply)
-            sendReplyViaNotification(replyAction, finalReply)
-            writeLog(prefs, "[$sourceLabel | $usedModel]\nВходящее: $incomingText\nБот: $finalReply")
+
+            val parts = if (staircaseMode) {
+                splitIntoStaircaseBubbles(finalReply)
+            } else {
+                listOf(finalReply)
+            }
+
+            for ((idx, bubble) in parts.withIndex()) {
+                sendReplyViaNotification(replyAction, bubble)
+                if (idx < parts.lastIndex) {
+                    delay(Random.nextLong(900L, 1500L))
+                }
+            }
+
+            writeLog(prefs, "[$sourceLabel | $usedModel]\nВходящее: $incomingText\nБот: ${parts.joinToString(" / ")}")
         } else {
             writeLog(prefs, "[$sourceLabel] Ошибка API: $lastError")
         }
+    }
+
+    private fun splitIntoStaircaseBubbles(text: String): List<String> {
+        val byLines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (byLines.size in 2..3) return byLines
+        if (byLines.size > 3) {
+            return listOf(byLines[0], byLines[1], byLines.drop(2).joinToString(" "))
+        }
+        return listOf(text.trim())
     }
 
     private fun callGeminiApi(
@@ -242,5 +288,42 @@ class WhatsAppReplyService : NotificationListenerService() {
     override fun onDestroy() {
         super.onDestroy()
         scope.cancel()
+    }
+}
+
+class QuickTileService : TileService() {
+
+    override fun onStartListening() {
+        super.onStartListening()
+        updateTileState()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
+        val newState = !prefs.getBoolean("is_enabled", false)
+        val endTime = if (newState) System.currentTimeMillis() + 30 * 60_000L else 0L
+
+        prefs.edit()
+            .putBoolean("is_enabled", newState)
+            .putLong("end_time", endTime)
+            .putString(
+                "last_log",
+                if (newState) "Включено из шторки на 30 минут." else "Выключено из шторки."
+            )
+            .apply()
+
+        updateTileState()
+    }
+
+    private fun updateTileState() {
+        val tile = qsTile ?: return
+        val prefs = getSharedPreferences("wa_gemini_prefs", Context.MODE_PRIVATE)
+        val enabled = prefs.getBoolean("is_enabled", false)
+        tile.state = if (enabled) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = if (enabled) "Вкл (30 мин)" else "Выкл"
+        }
+        tile.updateTile()
     }
 }

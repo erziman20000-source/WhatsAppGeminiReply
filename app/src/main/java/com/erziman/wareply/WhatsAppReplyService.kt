@@ -36,10 +36,12 @@ class WhatsAppReplyService : NotificationListenerService() {
 
         private val chatHistories = mutableMapOf<String, MutableList<Pair<String, String>>>()
         private val modelCooldownUntil = ConcurrentHashMap<String, Long>()
+        private var cachedGroqModels: List<String> = emptyList()
 
         fun clearHistory() {
             chatHistories.clear()
             modelCooldownUntil.clear()
+            cachedGroqModels = emptyList()
         }
     }
 
@@ -137,10 +139,12 @@ class WhatsAppReplyService : NotificationListenerService() {
         }
 
         val allModels = if (isGroq) {
-            listOf(
-                "llama-3.3-70b-versatile",
-                "llama-3.1-8b-instant"
-            )
+            if (cachedGroqModels.isEmpty()) {
+                cachedGroqModels = fetchGroqChatModels(apiKey)
+            }
+            cachedGroqModels.ifEmpty {
+                listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
+            }
         } else {
             listOf(
                 "gemini-3.8-flash",
@@ -232,6 +236,41 @@ class WhatsAppReplyService : NotificationListenerService() {
         val errorDetail: String,
         val httpCode: Int
     )
+
+    private fun fetchGroqChatModels(apiKey: String): List<String> {
+        return try {
+            val url = URL("https://api.groq.com/openai/v1/models")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Authorization", "Bearer $apiKey")
+                connectTimeout = 8000
+                readTimeout = 8000
+            }
+            if (conn.responseCode !in 200..299) return emptyList()
+
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val data = JSONObject(body).optJSONArray("data") ?: return emptyList()
+            val excluded = listOf("whisper", "tts", "guard", "prompt-guard", "playai", "distil-whisper", "orpheus")
+            val models = mutableListOf<String>()
+
+            for (i in 0 until data.length()) {
+                val id = data.getJSONObject(i).optString("id", "").trim()
+                if (id.isNotEmpty() && excluded.none { id.contains(it, ignoreCase = true) }) {
+                    models.add(id)
+                }
+            }
+            models.sortedBy { id ->
+                when {
+                    id.contains("llama", ignoreCase = true) -> 0
+                    id.contains("qwen", ignoreCase = true) -> 1
+                    id.contains("gemma", ignoreCase = true) -> 2
+                    else -> 3
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
     private fun streamGroqApi(
         apiKey: String,

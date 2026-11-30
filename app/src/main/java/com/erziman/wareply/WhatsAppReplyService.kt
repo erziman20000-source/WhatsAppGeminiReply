@@ -16,6 +16,7 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
 class WhatsAppReplyService : NotificationListenerService() {
@@ -34,9 +35,11 @@ class WhatsAppReplyService : NotificationListenerService() {
         )
 
         private val chatHistories = mutableMapOf<String, MutableList<Pair<String, String>>>()
+        private val modelCooldownUntil = ConcurrentHashMap<String, Long>()
 
         fun clearHistory() {
             chatHistories.clear()
+            modelCooldownUntil.clear()
         }
     }
 
@@ -94,7 +97,7 @@ class WhatsAppReplyService : NotificationListenerService() {
         }
 
         val humanDelayEnabled = prefs.getBoolean("human_delay", true)
-        val waitMs = if (humanDelayEnabled) Random.nextLong(4000L, 9000L) else 2500L
+        val waitMs = if (humanDelayEnabled) Random.nextLong(2500L, 5000L) else 1000L
 
         pendingJob?.cancel()
         pendingJob = scope.launch {
@@ -128,11 +131,11 @@ class WhatsAppReplyService : NotificationListenerService() {
         val history = chatHistories.getOrPut(historyKey) { mutableListOf() }
 
         history.add("user" to incomingText)
-        while (history.size > 12) {
+        while (history.size > 8) {
             history.removeAt(0)
         }
 
-        val modelsQueue = listOf(
+        val allModels = listOf(
             "gemini-3.8-flash",
             "gemini-4-hydrogen",
             "gemini-4-neon",
@@ -144,72 +147,90 @@ class WhatsAppReplyService : NotificationListenerService() {
             "gemini-4-carbon"
         )
 
-        var finalReply: String? = null
+        val now = System.currentTimeMillis()
+        var activeQueue = allModels.filter { (modelCooldownUntil[it] ?: 0L) <= now }
+        if (activeQueue.isEmpty()) {
+            modelCooldownUntil.clear()
+            activeQueue = allModels
+        }
+
         var usedModel = ""
         var lastError = ""
+        var sentParts: List<String> = emptyList()
+        var fullReplyText = ""
+        var firstBubbleSec = ""
+        val startTime = System.currentTimeMillis()
 
-        for ((index, modelName) in modelsQueue.withIndex()) {
-            val (reply, errorDetail, code) = callGeminiApi(apiKey, modelName, systemPrompt, history)
-            if (!reply.isNullOrBlank()) {
-                finalReply = reply
+        for ((index, modelName) in activeQueue.withIndex()) {
+            val result = streamGeminiApi(
+                apiKey = apiKey,
+                modelName = modelName,
+                systemPrompt = systemPrompt,
+                history = history,
+                staircaseMode = staircaseMode,
+                startTime = startTime,
+                onBubbleReady = { bubble ->
+                    sendReplyViaNotification(replyAction, bubble)
+                }
+            )
+
+            if (result.fullText.isNotBlank()) {
+                fullReplyText = result.fullText
+                sentParts = result.sentBubbles
                 usedModel = modelName
+                firstBubbleSec = result.firstBubbleSec
                 break
             }
-            lastError = errorDetail
 
-            if (code == 429 || code == 503 || code == 404 || code == -1) {
-                if (index < modelsQueue.lastIndex) delay(800)
+            lastError = result.errorDetail
+            when (result.httpCode) {
+                429 -> modelCooldownUntil[modelName] = System.currentTimeMillis() + 20 * 60_000L
+                404 -> modelCooldownUntil[modelName] = System.currentTimeMillis() + 6 * 60 * 60_000L
+                503, -1 -> modelCooldownUntil[modelName] = System.currentTimeMillis() + 2 * 60_000L
+            }
+
+            if (result.httpCode == 429 || result.httpCode == 503 || result.httpCode == 404 || result.httpCode == -1) {
+                if (index < activeQueue.lastIndex) delay(200)
             } else {
                 break
             }
         }
 
-        if (!finalReply.isNullOrBlank()) {
-            history.add("model" to finalReply)
-
-            val parts = if (staircaseMode) {
-                splitIntoStaircaseBubbles(finalReply)
-            } else {
-                listOf(finalReply)
-            }
-
-            for ((idx, bubble) in parts.withIndex()) {
-                sendReplyViaNotification(replyAction, bubble)
-                if (idx < parts.lastIndex) {
-                    delay(Random.nextLong(900L, 1500L))
-                }
-            }
-
-            writeLog(prefs, "[$sourceLabel | $usedModel]\nВходящее: $incomingText\nБот: ${parts.joinToString(" / ")}")
+        if (fullReplyText.isNotBlank()) {
+            history.add("model" to fullReplyText)
+            val totalSec = String.format("%.1f", (System.currentTimeMillis() - startTime) / 1000.0)
+            val timingTag = if (firstBubbleSec.isNotEmpty()) "1-й: ${firstBubbleSec}с | всё: ${totalSec}с" else "${totalSec}с"
+            writeLog(prefs, "[$sourceLabel | $usedModel | $timingTag]\nВходящее: $incomingText\nБот: ${sentParts.joinToString(" / ")}")
         } else {
             writeLog(prefs, "[$sourceLabel] Ошибка API: $lastError")
         }
     }
 
-    private fun splitIntoStaircaseBubbles(text: String): List<String> {
-        val byLines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        if (byLines.size in 2..3) return byLines
-        if (byLines.size > 3) {
-            return listOf(byLines[0], byLines[1], byLines.drop(2).joinToString(" "))
-        }
-        return listOf(text.trim())
-    }
+    private data class StreamResult(
+        val fullText: String,
+        val sentBubbles: List<String>,
+        val firstBubbleSec: String,
+        val errorDetail: String,
+        val httpCode: Int
+    )
 
-    private fun callGeminiApi(
+    private fun streamGeminiApi(
         apiKey: String,
         modelName: String,
         systemPrompt: String,
-        history: List<Pair<String, String>>
-    ): Triple<String?, String, Int> {
+        history: List<Pair<String, String>>,
+        staircaseMode: Boolean,
+        startTime: Long,
+        onBubbleReady: (String) -> Unit
+    ): StreamResult {
         return try {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$apiKey")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelName:streamGenerateContent?alt=sse&key=$apiKey")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("x-goog-api-key", apiKey)
-                setRequestProperty("Connection", "close")
-                connectTimeout = 45000
-                readTimeout = 45000
+                connectTimeout = 12000
+                readTimeout = 15000
                 doOutput = true
             }
 
@@ -220,12 +241,17 @@ class WhatsAppReplyService : NotificationListenerService() {
                 contentsArray.put(JSONObject().put("role", role).put("parts", partsArr))
             }
 
+            val generationConfig = JSONObject().apply {
+                put("maxOutputTokens", 150)
+            }
+
             val rootJson = JSONObject().apply {
                 if (systemPrompt.isNotBlank()) {
                     val sysPart = JSONObject().put("text", systemPrompt)
                     put("systemInstruction", JSONObject().put("parts", JSONArray().put(sysPart)))
                 }
                 put("contents", contentsArray)
+                put("generationConfig", generationConfig)
             }
 
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
@@ -233,26 +259,84 @@ class WhatsAppReplyService : NotificationListenerService() {
             }
 
             val code = conn.responseCode
-            if (code in 200..299) {
-                val responseStr = conn.inputStream.bufferedReader().use { it.readText() }
-                val jsonResponse = JSONObject(responseStr)
-                val candidates = jsonResponse.optJSONArray("candidates")
-                if (candidates == null || candidates.length() == 0) {
-                    return Triple(null, "Ответ заблокирован фильтром безопасности.", code)
-                }
-                val content = candidates.getJSONObject(0).optJSONObject("content")
-                val parts = content?.optJSONArray("parts")
-                if (parts == null || parts.length() == 0) {
-                    return Triple(null, "Пустой ответ (сработал фильтр безопасности).", code)
-                }
-                val text = parts.getJSONObject(0).getString("text").trim()
-                Triple(text, "", code)
-            } else {
+            if (code !in 200..299) {
                 val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "Нет описания"
-                Triple(null, "HTTP $code ($modelName): $errBody", code)
+                return StreamResult("", emptyList(), "", "HTTP $code ($modelName): $errBody", code)
+            }
+
+            val fullBuilder = StringBuilder()
+            val lineBuffer = StringBuilder()
+            val sentBubbles = mutableListOf<String>()
+            var firstBubbleSec = ""
+
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val trimmed = line?.trim() ?: continue
+                    if (!trimmed.startsWith("data:")) continue
+
+                    val jsonStr = trimmed.removePrefix("data:").trim()
+                    if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
+
+                    try {
+                        val chunk = JSONObject(jsonStr)
+                        val candidates = chunk.optJSONArray("candidates") ?: continue
+                        if (candidates.length() == 0) continue
+                        val content = candidates.getJSONObject(0).optJSONObject("content") ?: continue
+                        val parts = content.optJSONArray("parts") ?: continue
+                        if (parts.length() == 0) continue
+
+                        val piece = parts.getJSONObject(0).optString("text", "")
+                        if (piece.isEmpty()) continue
+
+                        fullBuilder.append(piece)
+                        lineBuffer.append(piece)
+
+                        if (staircaseMode && sentBubbles.size < 2) {
+                            while (sentBubbles.size < 2) {
+                                val nlIdx = lineBuffer.indexOf("\n")
+                                if (nlIdx == -1) break
+
+                                val readyLine = lineBuffer.substring(0, nlIdx).trim()
+                                lineBuffer.delete(0, nlIdx + 1)
+
+                                if (readyLine.isNotEmpty()) {
+                                    if (firstBubbleSec.isEmpty()) {
+                                        firstBubbleSec = String.format("%.1f", (System.currentTimeMillis() - startTime) / 1000.0)
+                                    }
+                                    onBubbleReady(readyLine)
+                                    sentBubbles.add(readyLine)
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Пропускаем неполные или служебные чанки
+                    }
+                }
+            }
+
+            val remaining = if (staircaseMode) {
+                lineBuffer.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+            } else {
+                fullBuilder.toString().trim()
+            }
+
+            if (remaining.isNotEmpty()) {
+                if (firstBubbleSec.isEmpty()) {
+                    firstBubbleSec = String.format("%.1f", (System.currentTimeMillis() - startTime) / 1000.0)
+                }
+                onBubbleReady(remaining)
+                sentBubbles.add(remaining)
+            }
+
+            val fullText = fullBuilder.toString().trim()
+            if (fullText.isEmpty()) {
+                StreamResult("", emptyList(), "", "Пустой ответ (фильтр безопасности).", code)
+            } else {
+                StreamResult(fullText, sentBubbles, firstBubbleSec, "", code)
             }
         } catch (e: Exception) {
-            Triple(null, "Сеть/VPN (${e.javaClass.simpleName}): ${e.message}", -1)
+            StreamResult("", emptyList(), "", "Сеть/VPN (${e.javaClass.simpleName}): ${e.message}", -1)
         }
     }
 

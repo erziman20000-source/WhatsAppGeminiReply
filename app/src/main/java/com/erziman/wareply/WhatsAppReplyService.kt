@@ -126,6 +126,7 @@ class WhatsAppReplyService : NotificationListenerService() {
             return
         }
 
+        val isGroq = apiKey.startsWith("gsk_")
         val systemPrompt = prefs.getString("system_prompt", "") ?: ""
         val staircaseMode = prefs.getBoolean("staircase_mode", true)
         val history = chatHistories.getOrPut(historyKey) { mutableListOf() }
@@ -135,17 +136,24 @@ class WhatsAppReplyService : NotificationListenerService() {
             history.removeAt(0)
         }
 
-        val allModels = listOf(
-            "gemini-3.8-flash",
-            "gemini-4-hydrogen",
-            "gemini-4-neon",
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-4-argon",
-            "gemini-4-carbon"
-        )
+        val allModels = if (isGroq) {
+            listOf(
+                "llama-3.3-70b-versatile",
+                "llama-3.1-8b-instant"
+            )
+        } else {
+            listOf(
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "gemini-3.7-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-4-argon",
+                "gemini-4-carbon"
+            )
+        }
 
         val now = System.currentTimeMillis()
         var activeQueue = allModels.filter { (modelCooldownUntil[it] ?: 0L) <= now }
@@ -162,17 +170,27 @@ class WhatsAppReplyService : NotificationListenerService() {
         val startTime = System.currentTimeMillis()
 
         for ((index, modelName) in activeQueue.withIndex()) {
-            val result = streamGeminiApi(
-                apiKey = apiKey,
-                modelName = modelName,
-                systemPrompt = systemPrompt,
-                history = history,
-                staircaseMode = staircaseMode,
-                startTime = startTime,
-                onBubbleReady = { bubble ->
-                    sendReplyViaNotification(replyAction, bubble)
-                }
-            )
+            val result = if (isGroq) {
+                streamGroqApi(
+                    apiKey = apiKey,
+                    modelName = modelName,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    staircaseMode = staircaseMode,
+                    startTime = startTime,
+                    onBubbleReady = { bubble -> sendReplyViaNotification(replyAction, bubble) }
+                )
+            } else {
+                streamGeminiApi(
+                    apiKey = apiKey,
+                    modelName = modelName,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    staircaseMode = staircaseMode,
+                    startTime = startTime,
+                    onBubbleReady = { bubble -> sendReplyViaNotification(replyAction, bubble) }
+                )
+            }
 
             if (result.fullText.isNotBlank()) {
                 fullReplyText = result.fullText
@@ -184,7 +202,7 @@ class WhatsAppReplyService : NotificationListenerService() {
 
             lastError = result.errorDetail
             when (result.httpCode) {
-                429 -> modelCooldownUntil[modelName] = System.currentTimeMillis() + 20 * 60_000L
+                429 -> modelCooldownUntil[modelName] = System.currentTimeMillis() + 5 * 60_000L
                 404 -> modelCooldownUntil[modelName] = System.currentTimeMillis() + 6 * 60 * 60_000L
                 503, -1 -> modelCooldownUntil[modelName] = System.currentTimeMillis() + 2 * 60_000L
             }
@@ -200,7 +218,8 @@ class WhatsAppReplyService : NotificationListenerService() {
             history.add("model" to fullReplyText)
             val totalSec = String.format("%.1f", (System.currentTimeMillis() - startTime) / 1000.0)
             val timingTag = if (firstBubbleSec.isNotEmpty()) "1-й: ${firstBubbleSec}с | всё: ${totalSec}с" else "${totalSec}с"
-            writeLog(prefs, "[$sourceLabel | $usedModel | $timingTag]\nВходящее: $incomingText\nБот: ${sentParts.joinToString(" / ")}")
+            val providerTag = if (isGroq) "Groq" else "Gemini"
+            writeLog(prefs, "[$sourceLabel | $providerTag: $usedModel | $timingTag]\nВходящее: $incomingText\nБот: ${sentParts.joinToString(" / ")}")
         } else {
             writeLog(prefs, "[$sourceLabel] Ошибка API: $lastError")
         }
@@ -213,6 +232,125 @@ class WhatsAppReplyService : NotificationListenerService() {
         val errorDetail: String,
         val httpCode: Int
     )
+
+    private fun streamGroqApi(
+        apiKey: String,
+        modelName: String,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        staircaseMode: Boolean,
+        startTime: Long,
+        onBubbleReady: (String) -> Unit
+    ): StreamResult {
+        return try {
+            val url = URL("https://api.groq.com/openai/v1/chat/completions")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Authorization", "Bearer $apiKey")
+                connectTimeout = 10000
+                readTimeout = 12000
+                doOutput = true
+            }
+
+            val messagesArray = JSONArray()
+            if (systemPrompt.isNotBlank()) {
+                messagesArray.put(JSONObject().put("role", "system").put("content", systemPrompt))
+            }
+            for ((role, msg) in history) {
+                val groqRole = if (role == "model") "assistant" else "user"
+                messagesArray.put(JSONObject().put("role", groqRole).put("content", msg))
+            }
+
+            val rootJson = JSONObject().apply {
+                put("model", modelName)
+                put("messages", messagesArray)
+                put("max_tokens", 150)
+                put("temperature", 0.7)
+                put("stream", true)
+            }
+
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(rootJson.toString())
+            }
+
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "Нет описания"
+                return StreamResult("", emptyList(), "", "HTTP $code ($modelName): $errBody", code)
+            }
+
+            val fullBuilder = StringBuilder()
+            val lineBuffer = StringBuilder()
+            val sentBubbles = mutableListOf<String>()
+            var firstBubbleSec = ""
+
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val trimmed = line?.trim() ?: continue
+                    if (!trimmed.startsWith("data:")) continue
+
+                    val jsonStr = trimmed.removePrefix("data:").trim()
+                    if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
+
+                    try {
+                        val chunk = JSONObject(jsonStr)
+                        val choices = chunk.optJSONArray("choices") ?: continue
+                        if (choices.length() == 0) continue
+                        val delta = choices.getJSONObject(0).optJSONObject("delta") ?: continue
+                        val piece = delta.optString("content", "")
+                        if (piece.isEmpty()) continue
+
+                        fullBuilder.append(piece)
+                        lineBuffer.append(piece)
+
+                        if (staircaseMode && sentBubbles.size < 2) {
+                            while (sentBubbles.size < 2) {
+                                val nlIdx = lineBuffer.indexOf("\n")
+                                if (nlIdx == -1) break
+
+                                val readyLine = lineBuffer.substring(0, nlIdx).trim()
+                                lineBuffer.delete(0, nlIdx + 1)
+
+                                if (readyLine.isNotEmpty()) {
+                                    if (firstBubbleSec.isEmpty()) {
+                                        firstBubbleSec = String.format("%.1f", (System.currentTimeMillis() - startTime) / 1000.0)
+                                    }
+                                    onBubbleReady(readyLine)
+                                    sentBubbles.add(readyLine)
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            val remaining = if (staircaseMode) {
+                lineBuffer.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+            } else {
+                fullBuilder.toString().trim()
+            }
+
+            if (remaining.isNotEmpty()) {
+                if (firstBubbleSec.isEmpty()) {
+                    firstBubbleSec = String.format("%.1f", (System.currentTimeMillis() - startTime) / 1000.0)
+                }
+                onBubbleReady(remaining)
+                sentBubbles.add(remaining)
+            }
+
+            val fullText = fullBuilder.toString().trim()
+            if (fullText.isEmpty()) {
+                StreamResult("", emptyList(), "", "Пустой ответ от Groq.", code)
+            } else {
+                StreamResult(fullText, sentBubbles, firstBubbleSec, "", code)
+            }
+        } catch (e: Exception) {
+            StreamResult("", emptyList(), "", "Сеть/VPN Groq (${e.javaClass.simpleName}): ${e.message}", -1)
+        }
+    }
 
     private fun streamGeminiApi(
         apiKey: String,
@@ -310,7 +448,6 @@ class WhatsAppReplyService : NotificationListenerService() {
                             }
                         }
                     } catch (_: Exception) {
-                        // Пропускаем неполные или служебные чанки
                     }
                 }
             }
